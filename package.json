@@ -1,0 +1,8 @@
+{
+  "name": "glitch-training-program",
+  "private": true,
+  "scripts": {
+    "start": "npx --yes serve -l 8080",
+    "serve": "python -m http.server 8080"
+  }
+}

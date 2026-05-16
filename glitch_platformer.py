@@ -1,8 +1,15 @@
 import pygame, sys, random, math
 
+from game_assets import get_game_assets
+
 
 WIDTH, HEIGHT = 960, 540
 FPS = 60
+
+
+def player_has_dropped(rect, screen_height=HEIGHT):
+    """True when the player has fallen below the visible play area."""
+    return rect.top > screen_height
 
 
 class Player:
@@ -427,9 +434,30 @@ SCENE_BEACH = 2
 
 SCENE_NAMES = ["Glitch Circus", "Abandoned Park", "Chaotic Beach"]
 
-# Level 1: 1 min, Level 2: 1 min, Level 3: 2 min
-LEVEL_TIMES = [60, 60, 120]
+SCENE_REWARD_KIND = ["coin", "ice_cream", "seashell"]
+REWARD_LABELS = {
+    "coin": "Coins",
+    "ice_cream": "Ice Cream",
+    "seashell": "Shells",
+}
+REWARD_SIZES = {
+    "coin": (32, 32),
+    "ice_cream": (30, 44),
+    "seashell": (36, 30),
+}
+
+# Level 1–3: 60 seconds each
+LEVEL_TIMES = [60, 60, 60]
 LEVEL_TIME_SECONDS = 120
+LEVEL_SCROLL_PX_PER_SEC = 180
+BALLOON_W, BALLOON_H = 40, 52
+SOCCER_W, SOCCER_H = 44, 44
+
+
+def level_pixel_width(scene_index):
+    """Level length scales with survival time so terrain does not end early."""
+    seconds = LEVEL_TIMES[scene_index]
+    return max(WIDTH * 4, WIDTH + int(seconds * LEVEL_SCROLL_PX_PER_SEC))
 
 
 class TrainingPlayer:
@@ -501,7 +529,7 @@ class TrainingPlayer:
             self.vel.x = self.speed
             self.facing = 1
 
-        crawling = keys[pygame.K_SPACE]
+        crawling = keys[pygame.K_c] or keys[pygame.K_LCTRL]
         if crawling and not self.is_crawling:
             self.is_crawling = True
             bottom = self.rect.bottom
@@ -514,10 +542,14 @@ class TrainingPlayer:
             self.rect.bottom = bottom
 
     def try_jump(self, keys):
-        jump_pressed = keys[pygame.K_w] or keys[pygame.K_UP]
+        jump_pressed = keys[pygame.K_SPACE] or keys[pygame.K_w] or keys[pygame.K_UP]
         if jump_pressed and self.on_ground:
             self.vel.y = -self.jump_strength
             self.on_ground = False
+
+    def try_fast_drop(self, keys):
+        if keys[pygame.K_DOWN]:
+            self.vel.y = max(self.vel.y, 520)
 
     def apply_physics(self, dt, level):
         if self.balloon_flight_timer > 0:
@@ -574,51 +606,29 @@ class TrainingPlayer:
         self.invincible_timer = 0.8
         return True
 
-    def draw(self, surf, camera):
+    def draw(self, surf, camera, assets=None):
         r = self.rect.move(-camera.x, -camera.y)
-        # base colors
+        if assets:
+            sprite = assets.player_crawl if self.is_crawling else assets.player_stand
+            if self.facing < 0:
+                sprite = pygame.transform.flip(sprite, True, False)
+            if self.invincible_timer > 0 and int(self.invincible_timer * 20) % 2 == 0:
+                flash = sprite.copy()
+                flash.fill((255, 255, 255), special_flags=pygame.BLEND_RGB_ADD)
+                sprite = flash
+            dest = sprite.get_rect(midbottom=r.midbottom)
+            surf.blit(sprite, dest)
+            return
+
         body_color = (40, 210, 220)
         head_color = (245, 225, 200)
-        hat_red = (230, 60, 60)
-        hat_yellow = (245, 220, 120)
-        hat_white = (245, 245, 245)
-
         if self.invincible_timer > 0 and int(self.invincible_timer * 20) % 2 == 0:
-            body_color = (255, 255, 255)
-            head_color = (255, 255, 255)
-
-        # body
+            body_color = head_color = (255, 255, 255)
         body_rect = pygame.Rect(r.x, r.y + r.height * 0.25, r.width, r.height * 0.75)
         pygame.draw.rect(surf, body_color, body_rect, border_radius=6)
-
-        # head
         head_radius = r.width // 2
         head_center = (r.centerx, int(r.y + head_radius))
         pygame.draw.circle(surf, head_color, head_center, head_radius)
-
-        # clown hat (three colored bands)
-        hat_height = head_radius + 6
-        base_y = head_center[1] - head_radius
-        points_red = [
-            (head_center[0] - head_radius, base_y),
-            (head_center[0] + head_radius, base_y),
-            (head_center[0], base_y - hat_height),
-        ]
-        pygame.draw.polygon(surf, hat_red, points_red)
-
-        band_yellow_top = base_y - hat_height * 0.4
-        band_yellow_bottom = base_y - hat_height * 0.2
-        band_yellow = pygame.Rect(
-            head_center[0] - head_radius + 2,
-            int(band_yellow_bottom),
-            r.width - 4,
-            int(band_yellow_top - band_yellow_bottom),
-        )
-        pygame.draw.rect(surf, hat_yellow, band_yellow)
-
-        pom_radius = max(3, head_radius // 2)
-        pom_center = (head_center[0], int(base_y - hat_height - pom_radius))
-        pygame.draw.circle(surf, hat_white, pom_center, pom_radius)
 
 
 class TrainingHazard:
@@ -697,17 +707,31 @@ class TrainingHazard:
             self.data["t"] = t
             self.rect.y = base_y + int(30 * math.sin(t * 2.5))
 
-        elif self.kind == "beach_ball":
-            vx = self.data.get("vx", 160 * self.data.get("dir", 1))
+        elif self.kind in ("beach_ball", "soccer_ball"):
+            ground_y = HEIGHT - 80
+            vx = self.data.get("vx", 180 * self.data.get("dir", 1))
             self.data["vx"] = vx
             self.rect.x += int(vx * dt)
+            self.rect.bottom = ground_y
             if self.rect.left < 0 or self.rect.right > level.pixel_width:
                 self.data["dir"] = -self.data.get("dir", 1)
                 self.data["vx"] = -vx
-            fuse = self.data.get("fuse", 10.0) - dt
-            self.data["fuse"] = fuse
-            if fuse <= 0:
-                self.data["explode"] = True
+            if self.kind == "beach_ball":
+                fuse = self.data.get("fuse", 14.0) - dt
+                self.data["fuse"] = fuse
+                if fuse <= 0:
+                    self.data["explode"] = True
+
+        elif self.kind == "falling_balloon":
+            anchor_y = self.data.setdefault("anchor_y", self.rect.centery)
+            t = self.data.get("t", 0.0) + dt
+            self.data["t"] = t
+            self.rect.centery = anchor_y + int(26 * math.sin(t * 2.2)) + int(8 * math.sin(t * 5.3))
+            vx = self.data.get("vx", 58 * self.data.get("dir", 1))
+            self.rect.x += int(vx * dt)
+            if self.rect.left < 40 or self.rect.right > level.pixel_width - 40:
+                self.data["dir"] = -self.data.get("dir", 1)
+                self.data["vx"] = abs(vx) * self.data["dir"]
 
         elif self.kind == "burrow_crab":
             if not self.data.get("emerged", False):
@@ -727,8 +751,15 @@ class TrainingHazard:
 
         # puddle / quicksand are static, handled through collision only
 
-    def draw(self, surf, camera):
+    def draw(self, surf, camera, assets=None):
         r = self.rect.move(-camera.x, -camera.y)
+        if assets:
+            sprite = assets.hazard_sprite(self.kind, r.width, r.height)
+            if sprite is None and self.kind == "falling_balloon":
+                sprite = pygame.transform.smoothscale(assets.balloon, (r.width, r.height))
+            if sprite is not None:
+                surf.blit(sprite, r.topleft)
+                return
 
         if self.kind == "rolling_ball":
             pygame.draw.circle(surf, (230, 60, 60), r.center, r.width // 2)
@@ -753,6 +784,29 @@ class TrainingHazard:
             pygame.draw.circle(surf, (255, 200, 100), (cx, cy), rad)
             pygame.draw.circle(surf, (255, 100, 80), (cx, cy), rad - 4, 2)
             pygame.draw.arc(surf, (255, 255, 255), r, 0, math.pi, 2)
+        elif self.kind == "soccer_ball":
+            cx, cy = r.center
+            rad = min(r.width, r.height) // 2 - 2
+            pygame.draw.circle(surf, (250, 250, 250), (cx, cy), rad)
+            pygame.draw.circle(surf, (20, 20, 20), (cx, cy), rad, 2)
+            pygame.draw.polygon(
+                surf,
+                (20, 20, 20),
+                [
+                    (cx, cy - rad // 2),
+                    (cx - rad // 3, cy - rad // 6),
+                    (cx - rad // 5, cy + rad // 3),
+                    (cx + rad // 5, cy + rad // 3),
+                    (cx + rad // 3, cy - rad // 6),
+                ],
+            )
+        elif self.kind == "falling_balloon":
+            cx = r.centerx
+            body = pygame.Rect(cx - 14, r.y + 4, 28, 34)
+            pygame.draw.ellipse(surf, (255, 70, 150), body)
+            pygame.draw.ellipse(surf, (255, 150, 200), (cx - 8, r.y + 10, 14, 12))
+            pygame.draw.polygon(surf, (255, 70, 150), [(cx - 5, body.bottom), (cx + 5, body.bottom), (cx, body.bottom + 6)])
+            pygame.draw.line(surf, (220, 220, 220), (cx, body.bottom + 6), (cx, r.bottom - 2), 2)
         elif self.kind in ("crab", "burrow_crab"):
             pygame.draw.rect(surf, (200, 120, 80), r, border_radius=3)
         elif self.kind == "laser":
@@ -775,29 +829,35 @@ class TrainingReward:
 
     def update(self, dt):
         self.t += dt
-        if self.kind == "balloon":
-            self.rect.y = self.base_y + int(math.sin(self.t * 2.0) * 20)
+        self.rect.y = self.base_y + int(math.sin(self.t * 2.2) * 14)
 
-    def draw(self, surf, camera):
+    def draw(self, surf, camera, assets=None):
         r = self.rect.move(-camera.x, -camera.y)
-        if self.kind == "balloon":
-            pygame.draw.line(
-                surf, (230, 230, 230), (r.centerx, r.bottom), (r.centerx, r.bottom + 10), 1
-            )
-            pygame.draw.circle(
-                surf,
-                (255, 120, 200),
-                (r.centerx, r.top + r.height // 4),
-                r.width // 2,
-            )
+        if assets:
+            sprite = assets.reward_sprite(self.kind, r.width, r.height)
+            if sprite is not None:
+                surf.blit(sprite, r.topleft)
+                return
+        if self.kind == "coin":
+            pygame.draw.circle(surf, (255, 210, 50), r.center, r.width // 2)
+            pygame.draw.circle(surf, (220, 170, 30), r.center, r.width // 2, 2)
+            pygame.draw.rect(surf, (200, 150, 20), (r.centerx - 2, r.y + 6, 4, r.height - 12))
+        elif self.kind == "ice_cream":
+            pygame.draw.rect(surf, (160, 110, 70), (r.centerx - 4, r.bottom - 14, 8, 14), border_radius=2)
+            pygame.draw.circle(surf, (255, 180, 210), (r.centerx, r.y + 12), 11)
+            pygame.draw.circle(surf, (255, 240, 250), (r.centerx - 5, r.y + 8), 5)
+        elif self.kind == "seashell":
+            pygame.draw.ellipse(surf, (255, 230, 210), r)
+            pygame.draw.arc(surf, (240, 190, 170), r.inflate(-4, -6), 0.4, math.pi - 0.4, 3)
         else:
             pygame.draw.rect(surf, (180, 250, 255), r, border_radius=6)
 
 
 class TrainingLevel:
-    def __init__(self, scene_index, base_damage):
+    def __init__(self, scene_index, base_damage, assets=None):
         self.scene_index = scene_index
         self.base_damage = base_damage
+        self.assets = assets
 
         self.tile_size = 48
         self.solid_tiles = []
@@ -809,7 +869,7 @@ class TrainingLevel:
         self.camera = pygame.Vector2(0, 0)
         self.time = 0.0
 
-        self.pixel_width = WIDTH * 2
+        self.pixel_width = level_pixel_width(scene_index)
         self.bg_color = (10, 10, 25)
 
         self.snowflakes = []
@@ -825,11 +885,103 @@ class TrainingLevel:
             self._build_park()
         else:
             self._build_beach()
+        self._extend_scrolling_terrain()
 
     def _build_common_layout(self):
         ground_y = HEIGHT - 80
         for x in range(0, self.pixel_width, self.tile_size):
             self.solid_tiles.append(pygame.Rect(x, ground_y, self.tile_size, self.tile_size))
+
+    def _tile_platform_run(self, start_tile, count, y):
+        for i in range(count):
+            x = (start_tile + i) * self.tile_size
+            if x + self.tile_size > self.pixel_width:
+                break
+            self.solid_tiles.append(pygame.Rect(x, y, self.tile_size, self.tile_size))
+
+    def _extend_scrolling_terrain(self):
+        chunk_tiles = 24
+        max_tile = self.pixel_width // self.tile_size
+
+        if self.scene_index == SCENE_CIRCUS:
+            platform_y = HEIGHT - 200
+            for chunk_start in range(0, max_tile, chunk_tiles):
+                if chunk_start < 12:
+                    continue
+                self._tile_platform_run(chunk_start + 4, 5, platform_y)
+                if chunk_start % 48 == 0:
+                    tx = (chunk_start + 10) * self.tile_size
+                    if tx < self.pixel_width - 100:
+                        self.jump_pads.append(pygame.Rect(tx, HEIGHT - 120, 40, 16))
+                if chunk_start % 36 == 12:
+                    tx = (chunk_start + 8) * self.tile_size
+                    ty = HEIGHT - 260
+                    if tx < self.pixel_width - 90:
+                        self.hazards.append(
+                            TrainingHazard(
+                                "trapeze",
+                                pygame.Rect(tx, ty, 90, 16),
+                                self.base_damage,
+                                {"base_y": ty},
+                            )
+                        )
+                if chunk_start % 42 == 6:
+                    rx = (chunk_start + 6) * self.tile_size
+                    if rx < self.pixel_width - 60:
+                        self._add_reward(rx, HEIGHT - 200 - REWARD_SIZES["coin"][1])
+        elif self.scene_index == SCENE_PARK:
+            mid_y = HEIGHT - 170
+            for chunk_start in range(0, max_tile, chunk_tiles):
+                if chunk_start < 8:
+                    continue
+                self._tile_platform_run(chunk_start + 2, 4, mid_y)
+                self._tile_platform_run(chunk_start + 10, 3, mid_y - 24)
+                if chunk_start % 40 == 0:
+                    px = (chunk_start + 5) * self.tile_size
+                    if px < self.pixel_width - 120:
+                        self.hazards.append(
+                            TrainingHazard("puddle", pygame.Rect(px, HEIGHT - 60, 100, 20), 0)
+                        )
+                if chunk_start % 50 == 10:
+                    bx = (chunk_start + 7) * self.tile_size
+                    if bx < self.pixel_width - 40:
+                        self._add_floating_balloon(bx)
+                if chunk_start % 44 == 8:
+                    sx = (chunk_start + 4) * self.tile_size
+                    if sx < self.pixel_width - 60:
+                        d = random.choice([-1, 1])
+                        self.hazards.append(
+                            TrainingHazard(
+                                "soccer_ball",
+                                pygame.Rect(sx, HEIGHT - 80 - SOCCER_H, SOCCER_W, SOCCER_H),
+                                self.base_damage,
+                                {"dir": d, "vx": 200 * d},
+                            )
+                        )
+                if chunk_start % 38 == 14:
+                    rx = (chunk_start + 3) * self.tile_size
+                    if rx < self.pixel_width - 60:
+                        self._add_reward(rx, HEIGHT - 190 - REWARD_SIZES["ice_cream"][1])
+        else:
+            laser_ys = [HEIGHT - 115, HEIGHT - 175, HEIGHT - 235]
+            for chunk_start in range(0, max_tile, chunk_tiles):
+                if chunk_start % 30 == 0:
+                    lx = chunk_start * self.tile_size + 60
+                    if lx < self.pixel_width - 120:
+                        ly = random.choice(laser_ys)
+                        self.hazards.append(
+                            TrainingHazard("laser", pygame.Rect(lx, ly, 90, 6), 3)
+                        )
+                if chunk_start % 45 == 15:
+                    qx = chunk_start * self.tile_size + 80
+                    if qx < self.pixel_width - 140:
+                        self.hazards.append(
+                            TrainingHazard("quicksand", pygame.Rect(qx, HEIGHT - 60, 120, 22), 0)
+                        )
+                if chunk_start % 40 == 20:
+                    rx = (chunk_start + 5) * self.tile_size
+                    if rx < self.pixel_width - 60:
+                        self._add_reward(rx, HEIGHT - 160 - REWARD_SIZES["seashell"][1])
 
     def _build_circus(self):
         self.bg_color = (25, 5, 40)
@@ -954,6 +1106,37 @@ class TrainingLevel:
                 "speed": random.uniform(60, 140),
                 "size": random.randint(1, 3),
             })
+        self._scatter_rewards(200, 210)
+
+    def _add_reward(self, x, y=None):
+        kind = SCENE_REWARD_KIND[self.scene_index]
+        w, h = REWARD_SIZES[kind]
+        if y is None:
+            y = random.randint(HEIGHT - 300, HEIGHT - 130) - h
+        self.rewards.append(TrainingReward(kind, pygame.Rect(int(x), int(y), w, h), 10))
+
+    def _scatter_rewards(self, start_x=180, spacing=200):
+        x = start_x
+        while x < self.pixel_width - 80:
+            heights = [HEIGHT - 130, HEIGHT - 180, HEIGHT - 240, HEIGHT - 300]
+            self._add_reward(x + random.randint(-35, 35), random.choice(heights) - REWARD_SIZES[SCENE_REWARD_KIND[self.scene_index]][1])
+            x += spacing + random.randint(-40, 40)
+
+    def _add_floating_balloon(self, x):
+        anchor_y = random.randint(HEIGHT - 340, HEIGHT - 150)
+        d = random.choice([-1, 1])
+        self.hazards.append(
+            TrainingHazard(
+                "falling_balloon",
+                pygame.Rect(x, anchor_y - BALLOON_H // 2, BALLOON_W, BALLOON_H),
+                max(1, self.base_damage // 2),
+                {
+                    "dir": d,
+                    "anchor_y": anchor_y,
+                    "vx": random.randint(48, 78) * d,
+                },
+            )
+        )
 
     def _build_park(self):
         self.bg_color = (15, 70, 40)
@@ -991,9 +1174,18 @@ class TrainingLevel:
         for rect in (puddle1, puddle2, puddle3, puddle4, puddle5, puddle6, puddle7, puddle8, puddle9):
             self.hazards.append(TrainingHazard("puddle", rect, 0))
 
-        for x in (220, 420, 680, 840, 1100, 1320, 1580, 1780):
-            rect = pygame.Rect(x, HEIGHT - 220, 24, 32)
-            self.rewards.append(TrainingReward("balloon", rect, value=15))
+        for x in range(160, self.pixel_width, 240):
+            self._add_floating_balloon(x + random.randint(-50, 50))
+        for x in range(220, self.pixel_width, 340):
+            d = random.choice([-1, 1])
+            self.hazards.append(
+                TrainingHazard(
+                    "soccer_ball",
+                    pygame.Rect(x, HEIGHT - 80 - SOCCER_H, SOCCER_W, SOCCER_H),
+                    self.base_damage,
+                    {"dir": d, "vx": random.randint(175, 235) * d},
+                )
+            )
 
         for _ in range(120):
             self.rain.append({
@@ -1009,6 +1201,7 @@ class TrainingLevel:
                 "w": random.randint(80, 180),
                 "h": random.randint(30, 70),
             })
+        self._scatter_rewards(180, 220)
 
     def _build_beach(self):
         self.bg_color = (20, 150, 190)
@@ -1034,14 +1227,18 @@ class TrainingLevel:
         self.hazards.append(TrainingHazard("quicksand", quick1, 0))
         self.hazards.append(TrainingHazard("quicksand", quick2, 0))
 
-        beach_ball1 = pygame.Rect(400, HEIGHT - 80 - 64, 64, 64)
-        beach_ball2 = pygame.Rect(1200, HEIGHT - 80 - 64, 64, 64)
-        self.hazards.append(
-            TrainingHazard("beach_ball", beach_ball1, 14, {"dir": 1, "vx": 160, "fuse": 12.0})
-        )
-        self.hazards.append(
-            TrainingHazard("beach_ball", beach_ball2, 14, {"dir": -1, "vx": -160, "fuse": 12.0})
-        )
+        ground_ball_y = HEIGHT - 80 - 48
+        for x in range(300, self.pixel_width, 350):
+            side = 1 if (x // 350) % 2 == 0 else -1
+            size = random.choice([48, 56, 64])
+            self.hazards.append(
+                TrainingHazard(
+                    "beach_ball",
+                    pygame.Rect(x, ground_ball_y - (64 - size), size, size),
+                    12,
+                    {"dir": side, "vx": 170 * side, "fuse": 20.0},
+                )
+            )
 
         for _ in range(6):
             self.clouds.append({
@@ -1057,6 +1254,7 @@ class TrainingLevel:
                 "dx": random.uniform(-2, -0.5),
                 "size": random.randint(1, 3),
             })
+        self._scatter_rewards(220, 230)
 
     def update(self, dt, player, game):
         self.time += dt
@@ -1111,18 +1309,24 @@ class TrainingLevel:
             if r.alive and r.rect.colliderect(player.rect):
                 r.alive = False
                 game.score += r.value
-                if r.kind == "balloon":
-                    player.balloon_flight_timer = max(player.balloon_flight_timer, 3.0)
-                if random.random() < 0.6:
-                    game.narrator_say(
-                        random.choice(
-                            [
-                                "Balloons collected. Fun now officially quantified.",
-                                "Reward acquired. Do not let it go to your head.",
-                                "See? Parks are not all doom and squirrels.",
-                            ]
-                        )
-                    )
+                game.reward_counts[r.kind] = game.reward_counts.get(r.kind, 0) + 1
+                game.level_reward_count += 1
+                if random.random() < 0.55:
+                    lines = {
+                        "coin": [
+                            "Coin secured. The circus accountant nods approvingly.",
+                            "Shiny. Probably not chocolate inside.",
+                        ],
+                        "ice_cream": [
+                            "Ice cream acquired. Brain freeze is optional.",
+                            "Sweet loot. Don't drop it in a puddle.",
+                        ],
+                        "seashell": [
+                            "Shell collected. The ocean wants it back eventually.",
+                            "Seashell secured. You hear a tiny wave cheer.",
+                        ],
+                    }
+                    game.narrator_say(random.choice(lines.get(r.kind, ["Reward collected."])))
         self.rewards = [r for r in self.rewards if r.alive]
 
         for h in self.hazards:
@@ -1152,7 +1356,16 @@ class TrainingLevel:
             if player.take_damage(h.damage):
                 game.on_player_hit(h.kind)
 
-            if h.kind not in ("rolling_ball", "bouncy_ball", "trapeze", "puddle", "quicksand"):
+            if h.kind not in (
+                "rolling_ball",
+                "bouncy_ball",
+                "trapeze",
+                "puddle",
+                "quicksand",
+                "soccer_ball",
+                "beach_ball",
+                "falling_balloon",
+            ):
                 h.alive = False
 
         if self.scene_index == SCENE_CIRCUS:
@@ -1206,6 +1419,22 @@ class TrainingLevel:
             rect = pygame.Rect(x, y, 40, 22)
             self.hazards.append(TrainingHazard("bird", rect, self.base_damage, {"vx": vx}))
 
+        if random.random() < 0.02:
+            x = random.randint(80, max(120, self.pixel_width - 80))
+            self._add_floating_balloon(x)
+
+        if random.random() < 0.016:
+            side = random.choice([-1, 1])
+            x = -70 if side > 0 else self.pixel_width + 30
+            self.hazards.append(
+                TrainingHazard(
+                    "soccer_ball",
+                    pygame.Rect(x, HEIGHT - 80 - SOCCER_H, SOCCER_W, SOCCER_H),
+                    self.base_damage,
+                    {"dir": side, "vx": 210 * side},
+                )
+            )
+
     def _update_beach(self, dt, player):
         if random.random() < 0.012:
             side = random.choice([-1, 1])
@@ -1229,17 +1458,16 @@ class TrainingLevel:
                 )
             )
 
-        if random.random() < 0.008:
+        if random.random() < 0.022:
             side = random.choice([-1, 1])
-            x = 100 if side == 1 else self.pixel_width - 100
-            y = HEIGHT - 140
-            rect = pygame.Rect(x, y, 64, 64)
+            x = -90 if side > 0 else self.pixel_width - 74
+            size = random.choice([48, 56, 64])
             self.hazards.append(
                 TrainingHazard(
                     "beach_ball",
-                    rect,
-                    14,
-                    {"dir": side, "vx": 160 * side, "fuse": 12.0},
+                    pygame.Rect(x, HEIGHT - 80 - size, size, size),
+                    12,
+                    {"dir": side, "vx": 175 * side, "fuse": 18.0},
                 )
             )
 
@@ -1264,8 +1492,11 @@ class TrainingLevel:
         self.camera.y = 0
 
     def draw(self, surf):
-        surf.fill(self.bg_color)
         cam = self.camera
+        if self.assets:
+            self.assets.draw_background(surf, self.scene_index, cam.x)
+        else:
+            surf.fill(self.bg_color)
 
         if self.scene_index == SCENE_CIRCUS:
             for s in self.snowflakes:
@@ -1299,19 +1530,39 @@ class TrainingLevel:
                 if -10 < wx < WIDTH + 10:
                     pygame.draw.circle(surf, (255, 255, 255), (wx, int(w["y"])), w["size"])
 
+        tile_sprite = None
+        if self.assets:
+            tile_sprite = self.assets.tiles[self.scene_index]
+
         for tile in self.solid_tiles:
             r = tile.move(-cam.x, -cam.y)
-            pygame.draw.rect(surf, (120, 130, 210), r)
+            if r.right < -TILE or r.left > WIDTH + TILE:
+                continue
+            if tile_sprite and r.y < HEIGHT - 40:
+                surf.blit(tile_sprite, r.topleft)
+            else:
+                pygame.draw.rect(surf, (120, 130, 210), r)
 
         if self.scene_index == SCENE_CIRCUS:
             for pad in self.jump_pads:
                 r = pad.move(-cam.x, -cam.y)
-                pygame.draw.rect(surf, (120, 250, 120), r, border_radius=6)
+                if r.right < 0 or r.left > WIDTH:
+                    continue
+                if self.assets:
+                    surf.blit(self.assets.jump_pad, r.topleft)
+                else:
+                    pygame.draw.rect(surf, (120, 250, 120), r, border_radius=6)
 
         for h in self.hazards:
-            h.draw(surf, cam)
+            hr = h.rect.move(-cam.x, -cam.y)
+            if hr.right < -80 or hr.left > WIDTH + 80:
+                continue
+            h.draw(surf, cam, self.assets)
         for r in self.rewards:
-            r.draw(surf, cam)
+            rr = r.rect.move(-cam.x, -cam.y)
+            if rr.right < 0 or rr.left > WIDTH:
+                continue
+            r.draw(surf, cam, self.assets)
 
         if self.scene_index == SCENE_PARK and self.thunder_flash > 0:
             flash = pygame.Surface((WIDTH, HEIGHT))
@@ -1321,13 +1572,14 @@ class TrainingLevel:
 
 
 class TrainingUI:
-    def __init__(self, screen):
+    def __init__(self, screen, assets=None):
         self.font = pygame.font.SysFont("consolas", 20)
         self.big_font = pygame.font.SysFont("consolas", 48, bold=True)
         self.message = ""
         self.message_timer = 0.0
         self.message_source = "NARRATOR"
         self.screen = screen
+        self.assets = assets
 
     def show_message(self, text, source="NARRATOR", duration=8.0):
         self.message = text
@@ -1342,7 +1594,13 @@ class TrainingUI:
 
     def draw_title(self):
         t = pygame.time.get_ticks() * 0.001
-        self.screen.fill((15, 5, 35))
+        if self.assets:
+            self.screen.blit(self.assets.title_bg, (0, 0))
+            overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            overlay.fill((10, 5, 30, 140))
+            self.screen.blit(overlay, (0, 0))
+        else:
+            self.screen.fill((15, 5, 35))
         for i in range(0, WIDTH + 200, 80):
             for j in range(0, HEIGHT + 200, 80):
                 dx = int(8 * math.sin(t + i * 0.02) * math.cos(j * 0.02))
@@ -1363,7 +1621,7 @@ class TrainingUI:
         self.screen.blit(intro, intro.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 25)))
         self.screen.blit(intro2, intro2.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 25)))
         hint = self.font.render(
-            "Press any key to start  |  W jump  A/D move  R dash  S dodge  Space crawl  E talk  P pause  Q quit",
+            "Press any key  |  Space/W jump  A/D move  Down fast-fall  C crawl  R dash  S dodge  E tips  P pause",
             True,
             (200, 180, 255),
         )
@@ -1373,31 +1631,98 @@ class TrainingUI:
         pygame.draw.circle(self.screen, (255, 200, 50), (80, HEIGHT - 80), 40, 3)
         pygame.draw.circle(self.screen, (255, 80, 120), (WIDTH - 80, HEIGHT - 80), 40, 3)
 
-    def draw_hud(self, player_hp, max_hp, time_left, scene_index, score):
-        bar_w, bar_h = 220, 18
-        x, y = 20, 20
-        pygame.draw.rect(self.screen, (40, 40, 60), (x, y, bar_w, bar_h), border_radius=6)
-        fill = int(bar_w * (player_hp / max_hp))
-        color = (80, 220, 80) if player_hp > max_hp * 0.5 else (240, 160, 80)
-        pygame.draw.rect(self.screen, color, (x, y, fill, bar_h), border_radius=6)
+    def draw_reward_panel(self, reward_counts, level_reward_count, scene_index):
+        panel_w, panel_h = 200, 108
+        px = WIDTH - panel_w - 14
+        py = 10
+        box = pygame.Rect(px, py, panel_w, panel_h)
+        pygame.draw.rect(self.screen, (12, 12, 32), box, border_radius=8)
+        pygame.draw.rect(self.screen, (80, 90, 150), box, 2, border_radius=8)
+        title = self.font.render("REWARDS", True, (255, 230, 140))
+        self.screen.blit(title, (px + 12, py + 8))
+        y = py + 32
+        for kind in SCENE_REWARD_KIND:
+            label = REWARD_LABELS[kind]
+            count = reward_counts.get(kind, 0)
+            icon = None
+            if self.assets:
+                icon = self.assets.reward_sprite(kind, 22, 22)
+            if icon:
+                self.screen.blit(icon, (px + 12, y - 2))
+            else:
+                pygame.draw.circle(self.screen, (200, 200, 220), (px + 22, y + 8), 8)
+            col = (255, 255, 180) if SCENE_REWARD_KIND[scene_index] == kind else (210, 215, 240)
+            txt = self.font.render(f"{label}: {count}", True, col)
+            self.screen.blit(txt, (px + 40, y))
+            y += 22
+        cur = REWARD_LABELS[SCENE_REWARD_KIND[scene_index]]
+        lvl = self.font.render(f"This level — {cur}: {level_reward_count}", True, (160, 255, 200))
+        self.screen.blit(lvl, (px + 10, py + panel_h - 24))
 
-        hp_txt = self.font.render(f"HP {int(player_hp)}/{max_hp}", True, (240, 240, 250))
-        self.screen.blit(hp_txt, (x + 8, y - 2))
+    def draw_hud(
+        self,
+        player_hp,
+        max_hp,
+        time_left,
+        level_duration,
+        scene_index,
+        score,
+        reward_counts,
+        level_reward_count,
+        hit_flash=0.0,
+        obstacle_flash=0.0,
+    ):
+        bar_w, bar_h = 300, 22
+        x = 20
+        highlight = hit_flash > 0 or obstacle_flash > 0
+
+        surv_y = 14
+        surv_label = self.font.render("SURVIVAL", True, (160, 220, 255))
+        self.screen.blit(surv_label, (x, surv_y))
+        bar_y = surv_y + 22
+        survived = max(0.0, level_duration - time_left)
+        surv_ratio = min(1.0, survived / max(1.0, level_duration))
+        pygame.draw.rect(self.screen, (35, 35, 55), (x, bar_y, bar_w, bar_h), border_radius=6)
+        pygame.draw.rect(
+            self.screen, (70, 190, 255), (x, bar_y, int(bar_w * surv_ratio), bar_h), border_radius=6
+        )
+        if highlight:
+            pygame.draw.rect(self.screen, (255, 230, 120), (x, bar_y, bar_w, bar_h), 2, border_radius=6)
+
+        hp_y = bar_y + 34
+        hp_label = self.font.render("HEALTH", True, (255, 180, 180) if highlight else (255, 200, 200))
+        self.screen.blit(hp_label, (x, hp_y))
+        hp_bar_y = hp_y + 22
+        hp_ratio = max(0.0, min(1.0, player_hp / max_hp))
+        hp_fill = int(bar_w * hp_ratio)
+        hp_color = (80, 220, 100) if hp_ratio > 0.5 else (240, 140, 70)
+        if hit_flash > 0 and int(hit_flash * 8) % 2 == 0:
+            hp_color = (255, 70, 70)
+        pygame.draw.rect(self.screen, (35, 35, 55), (x, hp_bar_y, bar_w, bar_h), border_radius=6)
+        pygame.draw.rect(self.screen, hp_color, (x, hp_bar_y, hp_fill, bar_h), border_radius=6)
+        border_col = (255, 220, 100) if highlight else (70, 70, 100)
+        pygame.draw.rect(self.screen, border_col, (x, hp_bar_y, bar_w, bar_h), 2, border_radius=6)
+
+        hp_txt = self.font.render(f"{int(player_hp)} / {max_hp}", True, (245, 245, 255))
+        self.screen.blit(hp_txt, (x + bar_w - hp_txt.get_width() - 8, hp_bar_y + 2))
 
         seconds = max(0, int(time_left))
         mins = seconds // 60
         secs = seconds % 60
         timer_txt = self.big_font.render(f"{mins:01d}:{secs:02d}", True, (240, 240, 255))
-        self.screen.blit(
-            timer_txt, timer_txt.get_rect(center=(WIDTH // 2, 30))
-        )
+        self.screen.blit(timer_txt, timer_txt.get_rect(center=(WIDTH // 2, 36)))
 
-        score_txt = self.font.render(f"Rewards: {score}", True, (220, 230, 255))
-        self.screen.blit(score_txt, (WIDTH - score_txt.get_width() - 20, 20))
+        if highlight:
+            warn = self.font.render("OBSTACLE HIT!", True, (255, 100, 100))
+            self.screen.blit(warn, warn.get_rect(center=(WIDTH // 2, 68)))
 
         scene_name = SCENE_NAMES[scene_index]
         scene_txt = self.font.render(scene_name, True, (210, 210, 255))
-        self.screen.blit(scene_txt, (20, 52))
+        self.screen.blit(scene_txt, (x, hp_bar_y + 30))
+
+        pts = self.font.render(f"Points: {score}", True, (200, 210, 255))
+        self.screen.blit(pts, (x, hp_bar_y + 52))
+        self.draw_reward_panel(reward_counts, level_reward_count, scene_index)
 
     def draw_message_box(self):
         if not self.message:
@@ -1584,50 +1909,63 @@ class TrainingUI:
 class TrainingGame:
     TITLE, PLAYING, PAUSED, TRANSITION_L2, TRANSITION_L3, GAME_OVER, GAME_WIN = range(7)
 
-    def __init__(self):
+    def __init__(self, on_player_drop=None):
         pygame.init()
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
         pygame.display.set_caption("GLITCH TRAINING PROGRAM")
         self.clock = pygame.time.Clock()
+        self.assets = get_game_assets()
+        self._on_player_drop = on_player_drop
 
         self.state = TrainingGame.TITLE
         self.scene_index = SCENE_CIRCUS
         self.damage_by_scene = [5, 8, 10]
 
         self.player = TrainingPlayer(80, HEIGHT - 180)
-        self.level = TrainingLevel(self.scene_index, self.current_damage)
-        self.ui = TrainingUI(self.screen)
+        self.level = TrainingLevel(self.scene_index, self.current_damage, self.assets)
+        self.ui = TrainingUI(self.screen, self.assets)
 
         self.time_left = LEVEL_TIMES[self.scene_index]
         self.score = 0
+        self.reward_counts = {k: 0 for k in SCENE_REWARD_KIND}
+        self.level_reward_count = 0
         self.narrator_scheme_count = 0
         self.transition_show_timer = 0.0
+        self.level_duration = LEVEL_TIMES[0]
+        self.hit_flash_timer = 0.0
+        self.obstacle_flash_timer = 0.0
 
     @property
     def current_damage(self):
         return self.damage_by_scene[self.scene_index]
 
     def reset_scene(self):
-        self.time_left = LEVEL_TIMES[self.scene_index]
-        self.level = TrainingLevel(self.scene_index, self.current_damage)
+        self.level_duration = LEVEL_TIMES[self.scene_index]
+        self.time_left = self.level_duration
+        self.level_reward_count = 0
+        self.level = TrainingLevel(self.scene_index, self.current_damage, self.assets)
         self.player.reset_for_scene(80, HEIGHT - 180)
+        self.hit_flash_timer = 0.0
+        self.obstacle_flash_timer = 0.0
 
         if self.scene_index == SCENE_CIRCUS:
             self.narrator_say(
-                "Level 1: the Circus of Mildly Concerning Safety Hazards. Survive for one minute."
+                "Level 1: the Circus. Survive one minute and collect coins."
             )
         elif self.scene_index == SCENE_PARK:
             self.narrator_say(
-                "Level 2: the Abandoned Park. You have one minute. Beware squirrels, birds, and suspiciously happy balloons."
+                "Level 2: the Park. Dodge hazards and collect ice cream."
             )
         else:
             self.narrator_say(
-                "Final Level: the Beach. Two minutes. Quicksand, angry crabs, and gravity-assisted coconuts await."
+                "Final level: the Beach. Collect seashells while you survive."
             )
 
     def reset_game(self):
         self.scene_index = SCENE_CIRCUS
         self.score = 0
+        self.reward_counts = {k: 0 for k in SCENE_REWARD_KIND}
+        self.level_reward_count = 0
         self.narrator_scheme_count = 0
         self.player = TrainingPlayer(80, HEIGHT - 180)
         self.reset_scene()
@@ -1643,18 +1981,18 @@ class TrainingGame:
 
         lines_per_scene = {
             SCENE_CIRCUS: [
-                "Tip: The trapeze only hits tall show-offs. Try crawling when it swings by.",
-                "Jump pads are absolutely safe. Probably. Maybe. Okay, 60% sure.",
+                "Coins sparkle on platforms. Touch them for points.",
+                "Tip: The trapeze only hits tall show-offs. Jump (Space) or crawl (C) when it swings by.",
                 "Juggling pins fly straight. Your path should not.",
             ],
             SCENE_PARK: [
-                "Balloons are free points. They only bite emotionally.",
+                "Ice cream is points. Brain freeze is not covered by training insurance.",
                 "Birds aim for your dignity first, HP second.",
                 "Squirrels are fast. Your dodge key is faster. Use S.",
             ],
             SCENE_BEACH: [
+                "Seashells wash up everywhere. Grab them before the tide of lasers gets you.",
                 "Quicksand is just slow sand. Unless you stand still in it.",
-                "Crabs respect dash speed more than personal space.",
                 "If coconuts fall from the sky, maybe don't admire the view.",
             ],
         }
@@ -1680,7 +2018,21 @@ class TrainingGame:
                     duration=8.0,
                 )
 
+    def handle_player_fall(self):
+        if self._on_player_drop:
+            self._on_player_drop()
+            return
+        self.player.reset_for_scene(80, HEIGHT - 180)
+        self.player.hp = max(0, self.player.hp - 8)
+        self.narrator_say("You fell! Respawned — keep going until the timer ends.", duration=3.0)
+
+    def quit_on_player_drop(self):
+        """Hook for tests; gameplay uses handle_player_fall (no game stop)."""
+        self.handle_player_fall()
+
     def on_player_hit(self, hazard_kind):
+        self.hit_flash_timer = 1.4
+        self.obstacle_flash_timer = 1.4
         if self.player.hp < 5:
             return
 
@@ -1748,6 +2100,8 @@ class TrainingGame:
             self.time_left = 0
 
         self.ui.update(dt)
+        self.hit_flash_timer = max(0.0, self.hit_flash_timer - dt)
+        self.obstacle_flash_timer = max(0.0, self.obstacle_flash_timer - dt)
         self.player.update_timers(dt)
 
         if dash_pressed:
@@ -1757,51 +2111,47 @@ class TrainingGame:
 
         self.player.handle_input(keys)
         self.player.try_jump(keys)
+        self.player.try_fast_drop(keys)
         self.player.apply_physics(dt, self.level)
 
         self.level.update(dt, self.player, self)
         self.level.update_camera(self.player)
 
-        if self.player.hp < 5:
-            self.state = TrainingGame.GAME_OVER
-            self.narrator_say(
-                "Training failed. On the bright side, the obstacles had a great time."
-            )
-            return
+        if player_has_dropped(self.player.rect):
+            self.handle_player_fall()
 
         if self.time_left <= 0:
-            # Time is up: only advance if you still have enough health.
-            if self.player.hp < 5:
+            if self.scene_index < SCENE_BEACH:
+                self.scene_index += 1
+                self.reset_scene()
+                self.narrator_say(
+                    f"Time's up — entering {SCENE_NAMES[self.scene_index]}. The field keeps running!"
+                )
+            elif self.player.hp < 5:
                 self.state = TrainingGame.GAME_OVER
                 self.narrator_say(
-                    "Timer expired with critical HP. The program declares this a very educational failure."
+                    "Time's up with critical HP. Training failed."
                 )
             else:
-                if self.scene_index < SCENE_BEACH:
-                    if self.scene_index == SCENE_CIRCUS:
-                        self.state = TrainingGame.TRANSITION_L2
-                        self.transition_show_timer = 2.0
-                    elif self.scene_index == SCENE_PARK:
-                        self.state = TrainingGame.TRANSITION_L3
-                        self.transition_show_timer = 2.0
-                    else:
-                        self.scene_index += 1
-                        self.reset_scene()
-                else:
-                    self.state = TrainingGame.GAME_WIN
-                    self.narrator_say(
-                        "You survived all three scenes. The training program is reluctantly impressed."
-                    )
+                self.state = TrainingGame.GAME_WIN
+                self.narrator_say(
+                    "You survived all three scenes. The training program is reluctantly impressed."
+                )
 
     def draw_playing(self):
         self.level.draw(self.screen)
-        self.player.draw(self.screen, self.level.camera)
+        self.player.draw(self.screen, self.level.camera, self.assets)
         self.ui.draw_hud(
             self.player.hp,
             self.player.max_hp,
             self.time_left,
+            self.level_duration,
             self.scene_index,
             self.score,
+            self.reward_counts,
+            self.level_reward_count,
+            self.hit_flash_timer,
+            self.obstacle_flash_timer,
         )
         self.ui.draw_message_box()
 
